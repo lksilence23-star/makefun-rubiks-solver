@@ -1,37 +1,74 @@
-# Rubik's Cube solver
+# Rubik's Cube solver v4 (candidate, not submitted)
 
-Entry for the make.fun bounty "Build the best Rubik's Cube solver,
-6 December 2026" — an original implementation of Kociemba's two-phase
-algorithm, written from scratch (no copied solver code, no dependencies,
-no network).
+Candidate improvement over v3 for the make.fun bounty "Build the best
+Rubik's Cube solver, 6 December 2026". Original Kociemba two-phase
+implementation, no dependencies, no network, no wall-clock reads.
+Deterministic: two executions on the practice set wrote byte-identical
+output (verified locally).
 
-## Method
+## What changed vs v3
 
-- The two-phase search runs on **six variants** of every cube: the three
-  choices of phase-1 axis (the UD, FB and RL subgroups, reached by
-  conjugating the cube by a whole-cube rotation) for the cube and for
-  its inverse. The shortest solution over the six variants wins.
-- **Phase 1** reaches the subgroup H (corners and edges oriented, slice
-  edges in the slice) with any of the 18 moves, exploring the whole
-  phase-1 tree to depth 12, pruned by the combined flip+slice
-  (1,013,760), twist+slice (1,082,565) and twist+flip (4,478,976)
-  tables and by the best solution found so far, which is shared across
-  variants. A quick first-solution pass over all six variants sets that
-  bound before the improving pass, which visits variants in order of
-  their first-solution length.
-- **Phase 2** solves from H with the 10 H-moves (U, D any power; R, L, F,
-  B half turns only), taking the shortest continuation within a margin
-  of 2 of its lower bound, pruned by the combined corner+slice and
-  edge+slice tables (967,680 each).
-- All tables are generated at run time by breadth-first search; nothing
-  is shipped and nothing is read from outside the repository.
-- The search is driven by fixed **node budgets** (300,000 nodes per
-  variant for the first-solution pass; 2,500,000 per variant and
-  9,000,000 per cube for the improving pass), never by the wall clock,
-  and uses no randomness — two executions write byte-identical output.
-  On the sets below the budgets never bind: every variant's phase-1
-  tree is exhausted, so the result is the two-phase optimum over the
-  six variants.
+1. **Mask-strengthened phase-1 heuristic.** Each coordinate-pair pruning
+   table (twist+flip, flip+slice, twist+slice) also records, for every
+   pair state, the set of values of an extra cubie coordinate (a slice
+   edge's position; a corner's position+orientation; an edge's
+   position+orientation) that can still reach its subgroup value along
+   some shortest pair path. If the actual cubie value is outside that
+   set, no phase-1 path of the pair-table length exists, so the bound
+   rises by one (admissible). Tables are generated at run time.
+2. **Faster search internals** (Uint16 move tables, child early-exit,
+   no per-node edge-array rotation; edge permutation is reconstructed
+   from the path only at subgroup positions).
+3. Same overall structure and **same 80M global node budget** as v3:
+   depth-12 six-variant floor, then a depth-13 pass with deterministically
+   shuffled move order. Per-variant depth-13 caps are 1.5x v3's
+   (1.8M/1.35M/750k/300k by current best length 20/19/18/other), which
+   the stronger heuristic makes affordable: actual node use on the sets
+   below was ~34M-71M, under the 80M cap.
+
+Profiling note: phase 2 is only ~1% of nodes, so phase-2 MITM/cache/
+exact variants were tested and rejected (no score change). The gain
+here is entirely from phase-1 pruning: on the practice set the same
+80M budget now reaches the exhaustive depth-13 result (743,223) that
+previously took ~4 minutes.
+
+## Local results (this VM, Node 24; grader is Node 22, 1 CPU, 60 s)
+
+All solutions replay-verified with the kit cube model (harness
+`ok=true` for every cube). Self-generated sets: 10 cubes, random
+16-18 move scrambles, no cancelling neighbours, par = scramble
+length - 2 (Hard sets: all scrambles 18 moves). A/B/C/Hard18 are the
+sets used for v3; D/E/Hard2 are fresh seeds (555/666/888) generated
+after v4 was built, to check generalization.
+
+| set | v2 | v3 | v4 | v4 avg | v4 time |
+|---|---|---|---|---|---|
+| practice | 716,323 | 722,018 | **743,223** | 18.30 | ~46-49 s |
+| A (seed 111) | 750,055 | 754,290 | 754,290 | 17.80 | ~38 s |
+| B (seed 222) | 788,613 | 788,613 | **807,266** | 17.60 | ~38 s |
+| C (seed 333) | 805,518 | 823,333 | **853,322** | 16.90 | ~30 s |
+| Hard18 (seed 444) | 826,797 | 826,797 | 826,797 | 18.10 | ~43 s |
+| D (seed 555) | - | 756,545 | **775,198** | 18.10 | ~42 s |
+| E (seed 666) | - | 757,070 | 757,070 | 18.30 | ~48 s |
+| Hard2 (seed 888) | - | 860,377 | 860,377 | 17.70 | ~34 s |
+
+v4 is never below v3 on these eight sets and is above it on five,
+by up to +29,989. Practice per-cube moves v4:
+19, 18, 18, 19, 18, 19, 19, 18, 19, 16.
+
+## Risks / limits
+
+- Worst local time was ~48 s (practice rerun, set E), inside the 60 s
+  limit but without a large margin. The 80M node budget bounds the
+  work deterministically; if the grader CPU is much slower than this
+  VM, timeout risk remains (same caveat as v3, whose worst local time
+  was ~46 s).
+- Still a two-phase solver, not optimal; no guarantee of a top-50
+  finish. The practice score equals the exhaustive depth-13 result,
+  so further gains would need depth-14-class search or a stronger
+  heuristic, neither of which fit the time budget in testing.
+- Mask tables add a few tens of MB of transient memory during table
+  generation; packed tables retained are ~17 MB.
 
 ## Run
 
@@ -39,46 +76,3 @@ no network).
 mkdir -p out
 MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
-
-`main.ts` is plain JavaScript in a `.ts` file (erasable syntax only), so
-it runs as-is on Node 22 (`node main.ts`), which the grader uses. It
-reads `<input>/<id>/cube.txt` for every instance id and writes
-`<output>/<id>/solution.txt` (moves separated by spaces).
-
-## Score (local)
-
-Practice set (par 14–16):
-
-| | score | avg moves |
-|---|---|---|
-| house baseline two-phase 1.0.0 | 585,405 | 21.8 |
-| previous version (UD axis only) | 663,744 | 19.8 |
-| this solver (6 variants) | **716,323** | **18.8** |
-
-Per-cube practice results: i001 19 moves, i002 20, i003 19, i004 19,
-i005 19, i006 19, i007 20, i008 18, i009 19, i010 16.
-
-Three self-generated sets of 10 cubes (random 16–18-move scrambles, no
-cancelling neighbours, scored against par = scramble length − 2):
-
-| set | previous | this solver | avg moves |
-|---|---|---|---|
-| A | 755,014 | **851,017** | 16.8 |
-| B | 705,973 | **772,726** | 17.8 |
-| C | 653,380 | **745,386** | 18.0 |
-
-Every solution was verified by replaying it on its cube. Runtime on
-one CPU is about 20 s for the practice set and 23–26 s for the
-self-generated sets (table generation ~2 s included), inside the 60 s
-budget with the node caps bounding the worst case.
-
-## Known limits
-
-- This is a two-phase solver, not an optimal solver: it returns the
-  shortest two-phase solution over the three axes and the inverse
-  cube, but the true optimum is typically 1–3 moves shorter. An IDA*
-  optimal search with corner (88M-state) and 6-edge (43M-state)
-  pattern databases was prototyped and ruled out: generating those
-  tables at run time takes far longer than the budget allows, and
-  even with them the IDA* tree at depth 18 did not finish within
-  30M nodes on a practice cube.

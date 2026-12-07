@@ -3,18 +3,26 @@
 //
 // Method: Kociemba's two-phase algorithm, implemented from scratch, run on
 // six variants of every cube: the three choices of phase-1 axis (the UD,
-// FB and RL subgroups) for the cube and for its inverse. Each variant
-// searches the whole phase-1 tree to depth 12 (pruned by the flip+slice,
-// twist+slice and twist+flip tables and by the best solution found so
-// far, shared across variants) and, at every subgroup position, the
-// shortest phase-2 continuation within a small margin of its lower bound
-// (pruned by the corner+slice and edge+slice tables). The shortest
-// solution over the six variants wins.
+// FB and RL subgroups) for the cube and for its inverse. First every cube
+// gets the depth-12 phase-1 search (pruned by mask-strengthened
+// flip+slice, twist+slice and twist+flip tables -- each pair table also
+// records which values of an extra cubie coordinate can still reach the
+// subgroup along a shortest pair path, raising the bound by one when the
+// actual cubie is outside that set -- and by the best solution found so
+// far, shared
+// across variants; at every subgroup position, the shortest phase-2
+// continuation within a small margin of its lower bound, pruned by the
+// corner+slice and edge+slice tables). Then the remaining node budget
+// (80M nodes across the set) is spent on a depth-13 phase-1 pass with
+// deterministically shuffled move order (seeded from the cube string),
+// allocated to the cubes with the longest current solutions first. The
+// depth-13 pass only ever replaces a solution with a shorter one.
 //
 // All tables are generated at run time by breadth-first search (no tables
 // are shipped, no network, no dependencies). The search is driven by fixed
-// node budgets, never by the wall clock, and uses no randomness, so two
-// executions write byte-identical output.
+// node budgets, never by the wall clock; the only randomness is a seeded
+// PRNG derived from the cube string, so two executions write
+// byte-identical output.
 //
 // Usage (as the grader runs it): node main.ts, with the set under
 // $MAKEFUN_INPUT_DIR (default /input) and answers under $MAKEFUN_OUTPUT_DIR
@@ -346,8 +354,8 @@ function rotEpInv(ep, cyc, times) {
 
 // ------------------------------------------------------- search
 const faceOf = (m) => (m / 3) | 0;
-const D1MAX = 12;
-const P2_MARGIN = 2;
+let D1MAX = 12;
+let P2_MARGIN = 2;
 const BUDGET_FIRST = 300000;   // per variant, first-solution pass
 const BUDGET_VARIANT = 2500000; // per variant, improving pass
 const BUDGET_CUBE = 9000000;   // improving-pass nodes across variants
@@ -364,13 +372,114 @@ for (let lf = -1; lf < 6; lf++) {
   ALLOWED2.push(H10.filter((h) => { const f = faceOf(H_MOVES[h]); return f !== lf && f !== lf - 3; }));
 }
 
+const FACE = new Int8Array(18), TIMES = new Int8Array(18);
+for (let m=0;m<18;m++){ FACE[m]=(m/3)|0; TIMES[m]=(m%3)+1; }
+const ALLOWED1F = ALLOWED1.map(a=>Int8Array.from(a));
+const ALLOWED2F = ALLOWED2.map(a=>Int8Array.from(a));
+const HFACE = new Int8Array(10);
+for (let h=0;h<10;h++) HFACE[h]=FACE[H_MOVES[h]];
 const T = buildTables();
-const twistMove = T.twistMove, flipMove = T.flipMove, sliceMove = T.sliceMove;
-const cpMove = T.cpMove, epMoveH = T.epMoveH, spMoveH = T.spMoveH;
+const twistMove = Uint16Array.from(T.twistMove), flipMove = Uint16Array.from(T.flipMove), sliceMove = Uint16Array.from(T.sliceMove);
+const cpMove = Uint16Array.from(T.cpMove), epMoveH = Uint16Array.from(T.epMoveH), spMoveH = Uint16Array.from(T.spMoveH);
 const flipSlicePrun = T.flipSlicePrun, twistSlicePrun = T.twistSlicePrun;
 const twistFlipPrun = T.twistFlipPrun, cpSlicePrun = T.cpSlicePrun, epSlicePrun = T.epSlicePrun;
 
+
+// ---- mask-strengthened phase-1 heuristic ----
+// For a coordinate pair with BFS distance d0, mask[state] is the set of
+// values of an extra coordinate (position of a slice edge for twist+flip,
+// corner position+orientation for flip+slice, edge position+orientation
+// for twist+slice) that can reach its goal value along some path of
+// length exactly d0 bringing the pair to its goal. If an actual cubie's
+// extra value is outside the mask, no phase-1 path of length d0 exists,
+// so the phase-1 distance is at least d0+1 (admissible).
+function buildMask(n1, n2, move1, move2, prun, trans, V, goalMask) {
+  const N = n1 * n2;
+  const nBytes = Math.ceil(V / 8);
+  const pre = [];
+  for (let m = 0; m < 18; m++) {
+    const perByte = [];
+    for (let b = 0; b < nBytes; b++) {
+      const tab = new Uint32Array(256);
+      for (let val = 0; val < 256; val++) {
+        let r = 0;
+        for (let k = 0; k < 8; k++) {
+          if (!(val >> k & 1)) continue;
+          const vp = b * 8 + k;
+          if (vp >= V) continue;
+          for (let v = 0; v < V; v++) if (trans[m][v] === vp) r |= (1 << v);
+        }
+        tab[val] = r;
+      }
+      perByte.push(tab);
+    }
+    pre.push(perByte);
+  }
+  let maxD = 0;
+  for (let i = 0; i < N; i++) if (prun[i] > maxD) maxD = prun[i];
+  const cnt = new Int32Array(maxD + 2);
+  for (let i = 0; i < N; i++) cnt[prun[i] + 1]++;
+  for (let d = 0; d <= maxD; d++) cnt[d + 1] += cnt[d];
+  const order = new Uint32Array(N);
+  const fill = Int32Array.from(cnt);
+  for (let i = 0; i < N; i++) order[fill[prun[i]]++] = i;
+  const mask = new Uint32Array(N);
+  const all = (1 << V) - 1;
+  for (let oi = 0; oi < N; oi++) {
+    const idx = order[oi];
+    const d0 = prun[idx];
+    if (d0 === 0) { mask[idx] = goalMask; continue; }
+    const x = (idx / n2) | 0, y = idx - x * n2;
+    const xB = x * 18, yB = y * 18;
+    let mm = 0;
+    for (let m = 0; m < 18; m++) {
+      const cidx = move1[xB + m] * n2 + move2[yB + m];
+      if (prun[cidx] !== d0 - 1) continue;
+      const cm = mask[cidx];
+      const pb = pre[m];
+      mm |= pb[0][cm & 255];
+      if (nBytes > 1) mm |= pb[1][(cm >> 8) & 255];
+      if (nBytes > 2) mm |= pb[2][(cm >> 16) & 255];
+      if (mm === all) break;
+    }
+    mask[idx] = mm;
+  }
+  return mask;
+}
+const posTrans = [], cornerTrans = [], edgeTrans = [];
+for (let m = 0; m < 18; m++) {
+  const pa = new Int8Array(12), ca = new Int8Array(24), ea = new Int8Array(24);
+  for (let q = 0; q < 12; q++) pa[POW[m].ep[q]] = q;
+  for (let q = 0; q < 8; q++) { const p = POW[m].cp[q]; for (let o = 0; o < 3; o++) ca[p * 3 + o] = q * 3 + ((o + POW[m].co[q]) % 3); }
+  for (let q = 0; q < 12; q++) { const p = POW[m].ep[q]; for (let o = 0; o < 2; o++) ea[p * 2 + o] = q * 2 + ((o + POW[m].eo[q]) & 1); }
+  posTrans.push(pa); cornerTrans.push(ca); edgeTrans.push(ea);
+}
+let goalCorner = 0; for (let p = 0; p < 8; p++) goalCorner |= (1 << (p * 3));
+let goalEdge = 0; for (let p = 0; p < 12; p++) goalEdge |= (1 << (p * 2));
+let maskA = buildMask(N_TWIST, N_FLIP, twistMove, flipMove, twistFlipPrun, posTrans, 12, (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11));
+let maskB = buildMask(N_FLIP, N_SLICE, flipMove, sliceMove, flipSlicePrun, cornerTrans, 24, goalCorner);
+let maskC = buildMask(N_TWIST, N_SLICE, twistMove, sliceMove, twistSlicePrun, edgeTrans, 24, goalEdge);
+
+const packedTF = new Uint16Array(N_TWIST * N_FLIP);
+for (let i = 0; i < packedTF.length; i++) packedTF[i] = maskA[i] | (twistFlipPrun[i] << 12);
+const packedFS = new Uint32Array(N_FLIP * N_SLICE);
+for (let i = 0; i < packedFS.length; i++) packedFS[i] = maskB[i] | (flipSlicePrun[i] << 24);
+const packedTS = new Uint32Array(N_TWIST * N_SLICE);
+for (let i = 0; i < packedTS.length; i++) packedTS[i] = maskC[i] | (twistSlicePrun[i] << 24);
+maskA = maskB = maskC = null;
+const sliceBits = new Uint16Array(N_SLICE);
+for (let sl = 0; sl < N_SLICE; sl++) { const ep = decodeSlice(sl); let b = 0; for (let i = 0; i < 12; i++) if (ep[i] >= 8) b |= (1 << i); sliceBits[sl] = b; }
+const cornerCheck = new Uint32Array(N_TWIST);
+for (let tw = 0; tw < N_TWIST; tw++) { const co = decodeTwist(tw); let b = 0; for (let p = 0; p < 8; p++) b |= (1 << (p * 3 + co[p])); cornerCheck[tw] = b; }
+const edgeCheck = new Uint32Array(N_FLIP);
+for (let fl = 0; fl < N_FLIP; fl++) { const eo = decodeFlip(fl); let b = 0; for (let p = 0; p < 12; p++) b |= (1 << (p * 2 + eo[p])); edgeCheck[fl] = b; }
+
 let nodes = 0, budget = 0, bestLen = Infinity, bestMoves = null;
+let totalNodes = 0;
+let rngState = 1;
+function rnd(){ rngState|=0; rngState=rngState+0x6D2B79F5|0; let t=Math.imul(rngState^rngState>>>15,1|rngState); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }
+let allowed1Cur = ALLOWED1F, allowed2Cur = ALLOWED2F;
+function shuffledAllowed(base){ return base.map(a=>{ const b=Int8Array.from(a); for(let i=b.length-1;i>0;i--){const j=(rnd()*(i+1))|0; const t=b[i];b[i]=b[j];b[j]=t;} return b; }); }
 let stopAtFirst = false, found = false;
 
 function h1(tw, fl, sl) {
@@ -387,21 +496,44 @@ function h2(cp, ep, sp) {
   return a > b ? a : b;
 }
 
+const epScratch = new Int8Array(12);
+const pathArr = new Int8Array(32);
+const epVals = new Int8Array(8);
+function encodeEpFast(ep) {
+  let n = 0;
+  for (let i = 0; i < 12; i++) { const v = ep[i]; if (v < 8) epVals[n++] = v; }
+  let idx = 0, used = 0;
+  for (let i = 0; i < 8; i++) {
+    const v = epVals[i];
+    idx += POP16[((1 << v) - 1) & ~used & 0xffff] * FACT[7 - i];
+    used |= 1 << v;
+  }
+  return idx;
+}
+function encodeSpFast(ep) {
+  const a = ep[8] - 8, b = ep[9] - 8, c = ep[10] - 8, d = ep[11] - 8;
+  let idx = 0;
+  idx += ((b < a) + (c < a) + (d < a)) * 6;
+  idx += ((c < b) + (d < b)) * 2;
+  idx += (d < c) ? 1 : 0;
+  return idx;
+}
 function phase2(cp, ep, sp, g, limit, lastFace, path2) {
   if (nodes > budget) return false;
   nodes++;
   if (cp === 0 && ep === 0 && sp === 0) return true;
   if (g >= limit) return false;
-  const allowed = ALLOWED2[lastFace + 1];
+  const allowed = allowed2Cur[lastFace + 1];
+  const cpBase = cp * 18, epBase = ep * 18, spBase = sp * 18;
   for (let k = 0; k < allowed.length; k++) {
     const h = allowed[k];
-    const m = H_MOVES[h];
-    const ncp = cpMove[cp * 18 + m];
-    const nep = epMoveH[ep * 18 + h];
-    const nsp = spMoveH[sp * 18 + h];
-    if (g + 1 + h2(ncp, nep, nsp) > limit) continue;
+    const ncp = cpMove[cpBase + H_MOVES[h]];
+    const nsp = spMoveH[spBase + h];
+    if (g + 1 + cpSlicePrun[ncp * N_SP + nsp] > limit) continue;
+    const nep = epMoveH[epBase + h];
+    if (g + 1 + epSlicePrun[nep * N_SP + nsp] > limit) continue;
     path2.push(h);
-    if (phase2(ncp, nep, nsp, g + 1, limit, faceOf(m), path2)) return true;
+    if (phase2(ncp, nep, nsp, g + 1, limit, HFACE[h], path2)) return true;
     path2.pop();
     if (nodes > budget) return false;
   }
@@ -421,15 +553,19 @@ function phase2Best(cp, ep, sp, cap) {
   return null;
 }
 
-function phase1(tw, fl, sl, cp, epArr, g, lastFace, path) {
+function phase1(tw, fl, sl, cp, ep0, g, lastFace) {
   if (nodes > budget) return;
   nodes++;
   if (tw === 0 && fl === 0 && sl === N_SLICE - 1) {
     const cap2 = Math.min(22 - g, bestLen - g - 1);
     if (cap2 >= 0) {
-      const p2 = phase2Best(cp, encodeEp(epArr), encodeSp(epArr), cap2);
+      for (let i = 0; i < 12; i++) epScratch[i] = ep0[i];
+      for (let i = 0; i < g; i++) { const m = pathArr[i]; rotEp(epScratch, EDGE_CYCLE[FACE[m]], TIMES[m]); }
+      const p2 = phase2Best(cp, encodeEpFast(epScratch), encodeSpFast(epScratch), cap2);
       if (p2 !== null) {
-        const moves = path.concat(p2.map((i) => H_MOVES[i]));
+        const moves = new Array(g + p2.length);
+        for (let i = 0; i < g; i++) moves[i] = pathArr[i];
+        for (let i = 0; i < p2.length; i++) moves[g + i] = H_MOVES[p2[i]];
         if (moves.length < bestLen) {
           bestLen = moves.length;
           bestMoves = moves;
@@ -440,23 +576,29 @@ function phase1(tw, fl, sl, cp, epArr, g, lastFace, path) {
     return;
   }
   if (g >= D1MAX) return;
-  const allowed = ALLOWED1[lastFace + 1];
+  const allowed = allowed1Cur[lastFace + 1];
   const twBase = tw * 18, flBase = fl * 18, slBase = sl * 18, cpBase = cp * 18;
+  const g1 = g + 1;
   for (let k = 0; k < allowed.length; k++) {
     const m = allowed[k];
+    const limit = Math.min(D1MAX, bestLen - 1) - g1;
     const ntw = twistMove[twBase + m];
     const nfl = flipMove[flBase + m];
+    const pTF = packedTF[ntw * N_FLIP + nfl];
+    const dTF = pTF >> 12;
+    if (dTF > limit) continue;
     const nsl = sliceMove[slBase + m];
-    const h = h1(ntw, nfl, nsl);
-    if (g + 1 + h > D1MAX || g + 1 + h >= bestLen) continue;
-    const f = faceOf(m);
-    const cyc = EDGE_CYCLE[f];
-    const times = (m % 3) + 1;
-    rotEp(epArr, cyc, times);
-    path.push(m);
-    phase1(ntw, nfl, nsl, cpMove[cpBase + m], epArr, g + 1, f, path);
-    path.pop();
-    rotEpInv(epArr, cyc, times);
+    const pFS = packedFS[nfl * N_SLICE + nsl];
+    const dFS = pFS >>> 24;
+    if (dFS > limit) continue;
+    const pTS = packedTS[ntw * N_SLICE + nsl];
+    const dTS = pTS >>> 24;
+    if (dTS > limit) continue;
+    if (dFS === limit && (cornerCheck[ntw] & ~pFS) !== 0) continue;
+    if (dTS === limit && (edgeCheck[nfl] & ~pTS) !== 0) continue;
+    if (dTF === limit && (sliceBits[nsl] & ~pTF) !== 0) continue;
+    pathArr[g] = m;
+    phase1(ntw, nfl, nsl, cpMove[cpBase + m], ep0, g1, FACE[m]);
     if (found || nodes > budget) return;
   }
 }
@@ -470,7 +612,8 @@ function searchVariant(coords, epArr, nodeBudget, firstOnly, initBest) {
   bestMoves = null;
   stopAtFirst = firstOnly;
   found = false;
-  phase1(coords.twist, coords.flip, coords.slice, coords.cp, epArr, 0, -1, []);
+  phase1(coords.twist, coords.flip, coords.slice, coords.cp, epArr, 0, -1);
+  totalNodes += nodes;
   return bestMoves;
 }
 
@@ -539,7 +682,9 @@ function inverseString(s) {
 }
 const invertMove = (m) => ((m / 3) | 0) * 3 + (2 - (m % 3));
 
-function solveCube(str) {
+let cubeHash = 0;
+function prepareCube(str) {
+  let hash = 0; for (let i=0;i<str.length;i++) hash = (Math.imul(hash,31) + str.charCodeAt(i))|0;
   const invStr = inverseString(str);
   const variants = [];
   for (const R of ROTATIONS) variants.push({ s: rotateString(str, R), R, inv: false });
@@ -576,17 +721,50 @@ function solveCube(str) {
     spent += nodes;
     if (res !== null && (best === null || res.length < best.length)) best = mapBack(v, res);
   }
-  return best === null ? [] : best;
+  return { variants, order, best, mapBack, hash };
+}
+
+function improveCube(st, budgetTotal) {
+  const startTotal = totalNodes;
+  const left = () => Math.max(0, budgetTotal - (totalNodes - startTotal));
+  D1MAX = 13;
+  P2_MARGIN = 2;
+  for (const i of st.order) {
+    if (left() <= 0) break;
+    rngState = (st.hash ^ 1000003 ^ (i * 9176) ^ st.best.length)|0;
+    allowed1Cur = shuffledAllowed(ALLOWED1F);
+    allowed2Cur = shuffledAllowed(ALLOWED2F);
+    const v = st.variants[i];
+    const adapt = st.best.length>=20?1800000:st.best.length===19?1350000:st.best.length===18?750000:300000;
+    const res = searchVariant(v.coords, v.cube.ep.slice(), Math.min(adapt, left()), false, st.best.length);
+    if (res !== null && res.length < st.best.length) st.best = st.mapBack(v, res);
+  }
+  allowed1Cur = ALLOWED1F; allowed2Cur = ALLOWED2F;
+  D1MAX = 12;
 }
 
 // ------------------------------------------------------- main
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-for (const id of readdirSync(I).sort()) {
+const ids = readdirSync(I).sort();
+const GLOBAL_NODE_BUDGET = 80000000;
+const states = ids.map((id) => {
   const str = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
   if (cubeFromFacelets(str) === null) throw new Error(`${id}/cube.txt names no cube`);
-  const moves = solveCube(str);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+  return prepareCube(str);
+});
+const remaining = Math.max(0, GLOBAL_NODE_BUDGET - totalNodes);
+const weights = states.map(s => Math.max(1, (s.best.length - 15) ** 2));
+const wsum = weights.reduce((a,b)=>a+b,0);
+const allocOrder = ids.map((_,i)=>i).sort((a,b)=>(states[b].best.length-states[a].best.length)||(a-b));
+for (const idx of allocOrder) {
+  const budget = Math.floor(remaining * weights[idx] / wsum);
+  improveCube(states[idx], budget);
 }
+for (let idx = 0; idx < ids.length; idx++) {
+  const moves = states[idx].best;
+  mkdirSync(join(O, ids[idx]), { recursive: true });
+  writeFileSync(join(O, ids[idx], 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+}
+
